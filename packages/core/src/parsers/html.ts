@@ -1,4 +1,3 @@
-import { parse } from "node-html-parser";
 import type { HtmlAnalysis, InternalLink, JsonLdAnalysis } from "../types.js";
 
 const IDENTITY_TYPES = new Set(["Organization", "WebSite", "Person", "Corporation", "LocalBusiness"]);
@@ -14,6 +13,65 @@ const CITABLE_TYPES = new Set([
   "HowTo",
   "Dataset",
 ]);
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "–",
+  mdash: "—",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+};
+
+function decodeEntities(input: string): string {
+  return input.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, body: string) => {
+    const lower = body.toLowerCase();
+    if (lower.startsWith("#x")) {
+      const cp = parseInt(lower.slice(2), 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    if (lower.startsWith("#")) {
+      const cp = parseInt(lower.slice(1), 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    return NAMED_ENTITIES[lower] ?? full;
+  });
+}
+
+function stripTags(html: string): string {
+  return decodeEntities(html.replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseAttributes(tagOpen: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  // Skip tag name at start
+  const rest = tagOpen.replace(/^<[a-zA-Z0-9:-]+/, "");
+  for (const m of rest.matchAll(attrRe)) {
+    const key = m[1]?.toLowerCase();
+    if (!key) continue;
+    const val = m[2] ?? m[3] ?? m[4] ?? "";
+    attrs[key] = decodeEntities(val);
+  }
+  return attrs;
+}
+
+function extractTagTexts(html: string, tag: string): string[] {
+  const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "gi");
+  const out: string[] = [];
+  for (const m of html.matchAll(re)) {
+    const text = stripTags(m[1] ?? "");
+    if (text) out.push(text);
+  }
+  return out;
+}
 
 function countWords(text: string): number {
   const cleaned = text.replace(/\s+/g, " ").trim();
@@ -45,8 +103,8 @@ function hasCompleteIdentityNode(node: unknown): boolean {
   if (!node || typeof node !== "object") return false;
   if (Array.isArray(node)) return node.some(hasCompleteIdentityNode);
   const obj = node as Record<string, unknown>;
-  if (Array.isArray(obj["@graph"])) {
-    if (hasCompleteIdentityNode(obj["@graph"])) return true;
+  if (Array.isArray(obj["@graph"]) && hasCompleteIdentityNode(obj["@graph"])) {
+    return true;
   }
   const t = obj["@type"];
   const types = typeof t === "string" ? [t] : Array.isArray(t) ? t : [];
@@ -77,7 +135,8 @@ function analyzeJsonLd(scripts: string[]): JsonLdAnalysis {
           const ctx = rec["@context"];
           if (
             (typeof ctx === "string" && ctx.toLowerCase().includes("schema.org")) ||
-            (Array.isArray(ctx) && ctx.some((c) => typeof c === "string" && c.toLowerCase().includes("schema.org")))
+            (Array.isArray(ctx) &&
+              ctx.some((c) => typeof c === "string" && c.toLowerCase().includes("schema.org")))
           ) {
             hasSchemaOrgContext = true;
           }
@@ -109,37 +168,41 @@ export function analyzeHtml(
   pageUrl: string,
   headers: Record<string, string>
 ): HtmlAnalysis {
-  const root = parse(html, {
-    blockTextElements: {
-      script: true,
-      noscript: true,
-      style: true,
-    },
-  });
+  // Remove HTML comments first so commented-out scripts/tags are ignored
+  const noComments = html.replace(/<!--[\s\S]*?-->/g, "");
 
-  const title = root.querySelector("title")?.text.replace(/\s+/g, " ").trim() ?? "";
-  const lang = root.querySelector("html")?.getAttribute("lang")?.trim() || null;
+  // Extract JSON-LD scripts before stripping <script> blocks
+  const jsonLdScripts: string[] = [];
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  for (const m of noComments.matchAll(scriptRe)) {
+    const attrs = parseAttributes(`<script ${m[1] ?? ""}>`);
+    const type = (attrs["type"] ?? "").toLowerCase().split(";")[0]?.trim();
+    if (type === "application/ld+json") {
+      jsonLdScripts.push(m[2] ?? "");
+    }
+  }
+  const jsonLd = analyzeJsonLd(jsonLdScripts);
 
-  const metaTags = root.querySelectorAll("meta");
+  const titleMatch = noComments.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch?.[1] ? stripTags(titleMatch[1]) : "";
+
+  const htmlTagMatch = noComments.match(/<html\b[^>]*>/i);
+  const lang = htmlTagMatch ? parseAttributes(htmlTagMatch[0])["lang"]?.trim() || null : null;
+
   let metaDescription = "";
   let ogTitle: string | null = null;
   let ogDescription: string | null = null;
   const robotsDirectives: string[] = [];
 
-  for (const meta of metaTags) {
-    const name = (meta.getAttribute("name") ?? "").toLowerCase().trim();
-    const property = (meta.getAttribute("property") ?? "").toLowerCase().trim();
-    const content = (meta.getAttribute("content") ?? "").trim();
+  for (const m of noComments.matchAll(/<meta\b[^>]*>/gi)) {
+    const attrs = parseAttributes(m[0]);
+    const name = (attrs["name"] ?? "").toLowerCase().trim();
+    const property = (attrs["property"] ?? "").toLowerCase().trim();
+    const content = (attrs["content"] ?? "").trim();
 
-    if (name === "description" && content && !metaDescription) {
-      metaDescription = content;
-    }
-    if (property === "og:title" && content && !ogTitle) {
-      ogTitle = content;
-    }
-    if (property === "og:description" && content && !ogDescription) {
-      ogDescription = content;
-    }
+    if (name === "description" && content && !metaDescription) metaDescription = content;
+    if (property === "og:title" && content && !ogTitle) ogTitle = content;
+    if (property === "og:description" && content && !ogDescription) ogDescription = content;
     if (
       (name === "robots" || name === "googlebot" || name === "gptbot" || name === "claudebot") &&
       content
@@ -150,42 +213,42 @@ export function analyzeHtml(
 
   const xRobotsTag = (headers["x-robots-tag"] ?? "").toLowerCase();
   if (xRobotsTag) robotsDirectives.push(xRobotsTag);
-
   const combinedDirectives = robotsDirectives.join(",");
   const hasNoIndex = /\bnoindex\b/i.test(combinedDirectives);
   const hasNoAi = /\bnoai\b|\bnoimageai\b/i.test(combinedDirectives);
 
-  const canonical =
-    root.querySelector('link[rel="canonical"]')?.getAttribute("href")?.trim() || null;
+  let canonical: string | null = null;
+  for (const m of noComments.matchAll(/<link\b[^>]*>/gi)) {
+    const attrs = parseAttributes(m[0]);
+    const rel = (attrs["rel"] ?? "").toLowerCase().split(/\s+/);
+    if (rel.includes("canonical") && attrs["href"]?.trim()) {
+      canonical = attrs["href"].trim();
+      break;
+    }
+  }
 
-  const jsonLdScripts = root
-    .querySelectorAll('script[type="application/ld+json"]')
-    .map((el) => el.text);
-  const jsonLd = analyzeJsonLd(jsonLdScripts);
+  // Isolate <body> if present and strip non-visible blocks
+  const bodyMatch = noComments.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  const rawBody = bodyMatch?.[1] ?? noComments;
+  const cleanBody = rawBody
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ");
 
-  const h1Els = root.querySelectorAll("h1");
-  const h1Count = h1Els.length;
-  const h1Text = h1Els[0]?.text.replace(/\s+/g, " ").trim() || null;
-
-  const h2Headings = root
-    .querySelectorAll("h2")
-    .map((el) => el.text.replace(/\s+/g, " ").trim())
-    .filter(Boolean)
-    .slice(0, 20);
-  const h3Headings = root
-    .querySelectorAll("h3")
-    .map((el) => el.text.replace(/\s+/g, " ").trim())
-    .filter(Boolean)
-    .slice(0, 20);
+  const h1List = extractTagTexts(cleanBody, "h1");
+  const h1Count = h1List.length;
+  const h1Text = h1List[0] ?? null;
+  const h2Headings = extractTagTexts(cleanBody, "h2").slice(0, 20);
+  const h3Headings = extractTagTexts(cleanBody, "h3").slice(0, 20);
 
   const questionHeadingCount = [...(h1Text ? [h1Text] : []), ...h2Headings, ...h3Headings].filter(
     (h) => h.includes("?") || /^(what|how|why|when|where|who|which|can|does|is|are)\b/i.test(h)
   ).length;
 
-  const hasListsOrTables =
-    root.querySelectorAll("ul li, ol li, table tr").length >= 2;
+  const listOrRowMatches = cleanBody.match(/<(?:li|tr)\b/gi) ?? [];
+  const hasListsOrTables = listOrRowMatches.length >= 2;
 
-  // Extract internal links for Fix Kit generation
   let pageOrigin = "";
   try {
     pageOrigin = new URL(pageUrl).origin;
@@ -194,8 +257,9 @@ export function analyzeHtml(
   }
   const seenLinks = new Set<string>();
   const internalLinks: InternalLink[] = [];
-  for (const a of root.querySelectorAll("a[href]")) {
-    const href = a.getAttribute("href")?.trim();
+  for (const m of cleanBody.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const attrs = parseAttributes(`<a ${m[1] ?? ""}>`);
+    const href = attrs["href"]?.trim();
     if (!href || href.startsWith("#") || href.startsWith("mailto:") || href.startsWith("tel:")) {
       continue;
     }
@@ -204,7 +268,7 @@ export function analyzeHtml(
       resolved.hash = "";
       if (pageOrigin && resolved.origin === pageOrigin && !seenLinks.has(resolved.href)) {
         seenLinks.add(resolved.href);
-        const text = a.text.replace(/\s+/g, " ").trim().slice(0, 80);
+        const text = stripTags(m[2] ?? "").slice(0, 80);
         internalLinks.push({ url: resolved.href, text: text || resolved.pathname });
         if (internalLinks.length >= 25) break;
       }
@@ -213,25 +277,15 @@ export function analyzeHtml(
     }
   }
 
-  // Parse clean body copy without script/style/noscript/svg
-  const body = root.querySelector("body") ?? root;
-  const cleanBody = parse(body.innerHTML);
-  for (const el of cleanBody.querySelectorAll("script, style, noscript, svg")) {
-    el.remove();
-  }
-  const visibleText = cleanBody.text.replace(/\s+/g, " ").trim();
-  const visibleWordCount = countWords(visibleText);
+  const visibleWordCount = countWords(stripTags(cleanBody));
 
-  // Lead paragraph: first substantial <p> (>= 10 words) near top
-  const paragraphs = cleanBody
-    .querySelectorAll("p")
-    .map((p) => countWords(p.text))
+  const paragraphs = extractTagTexts(cleanBody, "p")
+    .map((t) => countWords(t))
     .filter((w) => w >= 10);
   const leadParagraphWords = paragraphs[0] ?? 0;
 
-  // Empty SPA shell heuristic: standard SPA root container exists with very little visible text
-  const spaRoot = root.querySelector("#root, #app, #__next, #__nuxt, app-root");
-  const isEmptySpaShell = Boolean(spaRoot) && visibleWordCount < 50;
+  const hasSpaRoot = /\bid\s*=\s*["'](?:root|app|__next|__nuxt)["']|<app-root\b/i.test(rawBody);
+  const isEmptySpaShell = hasSpaRoot && visibleWordCount < 50;
 
   return {
     title,
