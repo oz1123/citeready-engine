@@ -7,7 +7,7 @@ COPY packages/core ./packages/core
 COPY adapters/apify ./adapters/apify
 
 RUN npm ci --workspace=@citeready/core --workspace=@citeready/apify-actor
-RUN npx esbuild adapters/apify/src/main.ts --bundle --format=esm --platform=node --target=node22 --packages=external --outfile=adapters/apify/dist/main.js
+RUN npx esbuild adapters/apify/src/main.ts --bundle --format=esm --platform=node --target=node22 --external:apify --outfile=adapters/apify/dist/main.js
 
 FROM apify/actor-node:22
 
