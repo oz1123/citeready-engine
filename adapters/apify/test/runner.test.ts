@@ -126,4 +126,39 @@ describe("runApifyAudit (PPE billing & sitemap discovery)", () => {
     expect(summary.succeededCount).toBe(3);
     expect(pushed).toHaveLength(3);
   });
+
+  it("stops immediately and omits unpaid items when Apify charge limit is reached (Finding #6)", async () => {
+    const pushed: Array<{ fixKit?: unknown }> = [];
+    let calls = 0;
+    const deps: ApifyRunnerDeps = {
+      fetchImpl: makeMockFetch(),
+      pushData: async (item) => {
+        pushed.push(item as { fixKit?: unknown });
+      },
+      charge: async ({ eventName }) => {
+        calls += 1;
+        if (eventName === "url-audited" && calls === 1) {
+          return { chargedCount: 1, eventChargeLimitReached: false };
+        }
+        // Exhaust budget when trying to charge fix-kit-generated
+        return { chargedCount: 0, eventChargeLimitReached: true };
+      },
+    };
+
+    const summary = await runApifyAudit(
+      {
+        urls: ["https://acme.example.com/", "https://acme.example.com/pricing"],
+        generateFixes: true,
+        discoverFromSitemap: false,
+        maxUrls: 10,
+      },
+      deps
+    );
+
+    expect(summary.chargeLimitReached).toBe(true);
+    expect(summary.succeededCount).toBe(1);
+    expect(summary.fixKitsGenerated).toBe(0);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]!.fixKit).toBeUndefined();
+  });
 });

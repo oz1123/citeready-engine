@@ -22,12 +22,19 @@ jobs:
       - run: npm run build:worker
       - run: npm run build:apify
       - run: npm run build:mcpize
-      - name: Live Benchmark Smoke Test (Worker bundle)
+      - name: Live 5-Site Benchmark Smoke Test
         run: |
           node --input-type=module -e '
             const mod = await import("./apps/worker/dist/worker.js");
             const worker = mod.default;
             const env = { INTERNAL_API_KEY: "ci-smoke-test-token" };
+            const sites = [
+              "https://cloudflare.com",
+              "https://stripe.com",
+              "https://supabase.com",
+              "https://example.com",
+              "https://wikipedia.org",
+            ];
             const res = await worker.fetch(
               new Request("https://ci.local/api/v1/batch", {
                 method: "POST",
@@ -35,14 +42,27 @@ jobs:
                   "content-type": "application/json",
                   authorization: "Bearer ci-smoke-test-token",
                 },
-                body: JSON.stringify({ urls: ["https://cloudflare.com", "https://example.com"] }),
+                body: JSON.stringify({ urls: sites, includeFixes: true }),
               }),
               env
             );
             const data = await res.json();
-            if (res.status !== 200 || data.succeededCount < 2) {
+            if (res.status !== 200 || data.succeededCount < 4) {
               console.error("Smoke test FAILED:", JSON.stringify(data));
               process.exit(1);
             }
-            console.log("Smoke test PASS:", data.results.map(r => `${r.url} -> ${r.score}/100 (${r.grade})`));
+            for (const r of data.results) {
+              if (r.status !== "ok") continue;
+              if (r.score < 0 || r.score > 100) {
+                console.error("Score out of bounds:", r.url, r.score);
+                process.exit(1);
+              }
+              const m = r.fixKit?.jsonLdSnippet?.match(/<script type="application\/ld\+json">\s*([\s\S]*?)\s*<\/script>/);
+              if (!m?.[1]) {
+                console.error("Missing JSON-LD in Fix Kit:", r.url);
+                process.exit(1);
+              }
+              JSON.parse(m[1]);
+            }
+            console.log("5-site smoke test PASS:", data.results.map(r => r.status === "ok" ? `${r.url} -> ${r.score}/100 (${r.grade})` : `${r.url} -> ${r.errorCode}`));
           '

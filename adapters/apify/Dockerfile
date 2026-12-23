@@ -4,17 +4,21 @@ WORKDIR /usr/src/app
 COPY package*.json ./
 COPY tsconfig.base.json ./
 COPY packages/core ./packages/core
+COPY adapters/shared ./adapters/shared
 COPY adapters/apify ./adapters/apify
 
-RUN npm ci --workspace=@citeready/core --workspace=@citeready/apify-actor
+# Include workspace root so root devDependencies (esbuild) are installed
+RUN npm ci --include-workspace-root --workspace=@citeready/core --workspace=@citeready/apify-actor
 RUN npx esbuild adapters/apify/src/main.ts --bundle --format=esm --platform=node --target=node22 --external:apify --outfile=adapters/apify/dist/main.js
 
 FROM apify/actor-node:22
 
 WORKDIR /usr/src/app
-COPY --from=builder /usr/src/app/package.json ./
-COPY --from=builder /usr/src/app/node_modules ./node_modules
-COPY --from=builder /usr/src/app/adapters/apify/package.json ./adapters/apify/package.json
+COPY package*.json ./
+COPY packages/core/package.json ./packages/core/package.json
+COPY adapters/apify/package.json ./adapters/apify/package.json
+RUN npm ci --omit=dev --workspace=@citeready/apify-actor
+
 COPY --from=builder /usr/src/app/adapters/apify/dist ./adapters/apify/dist
 
 CMD ["node", "adapters/apify/dist/main.js"]

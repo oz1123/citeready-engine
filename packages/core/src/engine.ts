@@ -1,9 +1,9 @@
 import { safeFetchText } from "./fetcher.js";
 import { generateFixKit } from "./fixkit.js";
 import { analyzeHtml } from "./parsers/html.js";
-import { parseLlmsTxt } from "./parsers/llms.js";
+import { isValidLlmsContentType, parseLlmsTxt } from "./parsers/llms.js";
 import { evaluateRobotsTxt } from "./parsers/robots.js";
-import { extractSitemapUrls } from "./parsers/sitemap.js";
+import { parseSitemapXml } from "./parsers/sitemap.js";
 import { scoreAudit } from "./scoring.js";
 import { InvalidUrlError, normalizeUrlForDedup, SsrfError, validatePublicUrl } from "./ssrf.js";
 import type {
@@ -12,6 +12,7 @@ import type {
   AuditSignals,
   BatchAuditResult,
   OriginArtifacts,
+  SubrequestBudget,
 } from "./types.js";
 
 const ORIGIN_MAX_BYTES = 256_000;
@@ -26,51 +27,121 @@ export async function fetchOriginArtifacts(
 
   const timeoutMs = options.timeoutMs ?? 5000;
   const fetchImpl = options.fetchImpl;
+  const subrequestBudget = options.subrequestBudget;
+  const sitemapLimit = Math.max(1, Math.min(500, options.sitemapLimit ?? 50));
 
-  const [robotsRes, llmsRes, llmsFullRes] = await Promise.all([
+  // Auxiliary origin files use maxRedirects: 1 to keep subrequests tight on Cloudflare Workers
+  const [robotsRes, llmsRes, llmsFullHeadRes] = await Promise.all([
     safeFetchText(`${origin}/robots.txt`, {
       timeoutMs,
       maxBytes: ORIGIN_MAX_BYTES,
-      maxRedirects: 2,
+      maxRedirects: 1,
       fetchImpl,
+      subrequestBudget,
     }),
     safeFetchText(`${origin}/llms.txt`, {
       timeoutMs,
       maxBytes: ORIGIN_MAX_BYTES,
-      maxRedirects: 2,
+      maxRedirects: 1,
       fetchImpl,
+      subrequestBudget,
     }),
     safeFetchText(`${origin}/llms-full.txt`, {
       timeoutMs,
       maxBytes: 16_384,
-      maxRedirects: 2,
+      maxRedirects: 1,
       method: "HEAD",
       fetchImpl,
+      subrequestBudget,
     }),
   ]);
 
-  const robotsTxt = robotsRes.ok ? robotsRes.text : null;
+  let hasLlmsFull = false;
+  if (llmsFullHeadRes.ok && llmsFullHeadRes.status === 200) {
+    hasLlmsFull = isValidLlmsContentType(llmsFullHeadRes.contentType);
+  } else if (!llmsFullHeadRes.ok && llmsFullHeadRes.httpStatus === 405) {
+    // Fallback to bounded GET when server disallows HEAD
+    const llmsFullGetRes = await safeFetchText(`${origin}/llms-full.txt`, {
+      timeoutMs,
+      maxBytes: 1024,
+      maxRedirects: 1,
+      method: "GET",
+      fetchImpl,
+      subrequestBudget,
+    });
+    hasLlmsFull =
+      llmsFullGetRes.ok &&
+      llmsFullGetRes.status === 200 &&
+      isValidLlmsContentType(llmsFullGetRes.contentType, llmsFullGetRes.text);
+  }
+
+  const robotsTxt = robotsRes.ok && robotsRes.status === 200 ? robotsRes.text : null;
   const preliminaryRobots = evaluateRobotsTxt(robotsTxt, "/");
-  const sitemapTarget = preliminaryRobots.sitemaps[0] ?? `${origin}/sitemap.xml`;
 
-  const sitemapRes = await safeFetchText(sitemapTarget, {
-    timeoutMs,
-    maxBytes: ORIGIN_MAX_BYTES,
-    maxRedirects: 2,
-    fetchImpl,
-  });
+  // Restrict sitemap fetches to same-origin (prevents cross-origin GET amplification) with fallback to /sitemap.xml
+  const sitemapCandidates: string[] = [];
+  for (const sm of preliminaryRobots.sitemaps) {
+    try {
+      if (new URL(sm).origin === origin && !sitemapCandidates.includes(sm)) {
+        sitemapCandidates.push(sm);
+      }
+    } catch {
+      // ignore invalid sitemap URL
+    }
+  }
+  const defaultSitemap = `${origin}/sitemap.xml`;
+  if (!sitemapCandidates.includes(defaultSitemap)) {
+    sitemapCandidates.push(defaultSitemap);
+  }
 
-  const sitemapUrls = sitemapRes.ok ? extractSitemapUrls(sitemapRes.text, origin, 50) : [];
+  let sitemapUrls: string[] = [];
+  let sitemapFound = false;
+
+  for (const candidate of sitemapCandidates.slice(0, 2)) {
+    const sitemapRes = await safeFetchText(candidate, {
+      timeoutMs,
+      maxBytes: ORIGIN_MAX_BYTES,
+      maxRedirects: 1,
+      fetchImpl,
+      subrequestBudget,
+    });
+    if (!sitemapRes.ok || sitemapRes.status !== 200) continue;
+
+    const parsed = parseSitemapXml(sitemapRes.text, origin, sitemapLimit);
+    if (parsed.pageUrls.length > 0) {
+      sitemapUrls = parsed.pageUrls;
+      sitemapFound = true;
+      break;
+    }
+    if (parsed.isSitemapIndex && parsed.childSitemaps.length > 0) {
+      sitemapFound = true;
+      // Expand first child same-origin sitemap cleanly within budget
+      const childRes = await safeFetchText(parsed.childSitemaps[0]!, {
+        timeoutMs,
+        maxBytes: ORIGIN_MAX_BYTES,
+        maxRedirects: 1,
+        fetchImpl,
+        subrequestBudget,
+      });
+      if (childRes.ok && childRes.status === 200) {
+        const childParsed = parseSitemapXml(childRes.text, origin, sitemapLimit);
+        sitemapUrls = childParsed.pageUrls;
+      }
+      break;
+    }
+  }
+
+  const llmsOk200 = llmsRes.ok && llmsRes.status === 200;
   const artifacts: OriginArtifacts = {
     origin,
     robotsTxt,
-    robotsFound: robotsRes.ok,
-    llmsTxt: llmsRes.ok ? llmsRes.text : null,
-    llmsContentType: llmsRes.ok ? llmsRes.contentType : null,
-    llmsFound: llmsRes.ok,
-    hasLlmsFull: llmsFullRes.ok && llmsFullRes.status >= 200 && llmsFullRes.status < 300,
+    robotsFound: robotsRes.ok && robotsRes.status === 200,
+    llmsTxt: llmsOk200 ? llmsRes.text : null,
+    llmsContentType: llmsOk200 ? llmsRes.contentType : null,
+    llmsFound: llmsOk200,
+    hasLlmsFull,
     sitemapUrls,
-    sitemapFound: sitemapRes.ok && sitemapUrls.length > 0,
+    sitemapFound,
   };
 
   originCache?.set(origin, artifacts);
@@ -86,6 +157,9 @@ export async function auditUrl(
   const timeoutMs = options.timeoutMs ?? 5000;
   const maxHtmlBytes = options.maxHtmlBytes ?? 1_500_000;
   const includeFixes = options.includeFixes ?? true;
+  const subrequestBudget: SubrequestBudget | undefined =
+    options.subrequestBudget ??
+    (options.maxSubrequests ? { used: 0, limit: options.maxSubrequests } : undefined);
 
   let validated: URL;
   try {
@@ -106,6 +180,7 @@ export async function auditUrl(
     maxRedirects: 2,
     requireHtml: true,
     fetchImpl: options.fetchImpl,
+    subrequestBudget,
   });
 
   if (!pageRes.ok) {
@@ -121,9 +196,15 @@ export async function auditUrl(
 
   const finalParsed = new URL(pageRes.finalUrl);
   const origin = finalParsed.origin;
-  const artifacts = await fetchOriginArtifacts(origin, options, originCache);
+  const artifacts = await fetchOriginArtifacts(
+    origin,
+    { ...options, subrequestBudget },
+    originCache
+  );
 
-  const robots = evaluateRobotsTxt(artifacts.robotsTxt, finalParsed.pathname || "/");
+  // Include query string for RFC 9309 robots.txt path matching
+  const robotsTargetPath = (finalParsed.pathname || "/") + finalParsed.search;
+  const robots = evaluateRobotsTxt(artifacts.robotsTxt, robotsTargetPath);
   const llms = parseLlmsTxt(artifacts.llmsTxt, artifacts.llmsContentType, artifacts.hasLlmsFull);
   const html = analyzeHtml(pageRes.text, pageRes.finalUrl, pageRes.headers);
 
@@ -186,11 +267,15 @@ export async function auditBatch(
     uniqueUrls.push(raw);
   }
 
+  const subrequestBudget: SubrequestBudget | undefined =
+    options.subrequestBudget ??
+    (options.maxSubrequests ? { used: 0, limit: options.maxSubrequests } : undefined);
+
   const originCache = new Map<string, OriginArtifacts>();
   const results: AuditResult[] = [];
 
   for (const url of uniqueUrls) {
-    const res = await auditUrl(url, options, originCache);
+    const res = await auditUrl(url, { ...options, subrequestBudget }, originCache);
     results.push(res);
   }
 

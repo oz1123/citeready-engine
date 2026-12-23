@@ -14,6 +14,22 @@ const CITABLE_TYPES = new Set([
   "Dataset",
 ]);
 
+const ROBOTS_META_NAMES = new Set([
+  "robots",
+  "googlebot",
+  "gptbot",
+  "oai-searchbot",
+  "claudebot",
+  "claude-searchbot",
+  "perplexitybot",
+  "google-extended",
+  "applebot-extended",
+  "ccbot",
+]);
+
+const RAW_TEXT_TAGS = new Set(["script", "style", "noscript", "svg"]);
+const SPA_ROOT_IDS = new Set(["root", "app", "__next", "__nuxt"]);
+
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
   lt: "<",
@@ -29,7 +45,8 @@ const NAMED_ENTITIES: Record<string, string> = {
 };
 
 function decodeEntities(input: string): string {
-  return input.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, body: string) => {
+  if (!input.includes("&")) return input;
+  return input.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,8});/gi, (full, body: string) => {
     const lower = body.toLowerCase();
     if (lower.startsWith("#x")) {
       const cp = parseInt(lower.slice(2), 16);
@@ -43,40 +60,82 @@ function decodeEntities(input: string): string {
   });
 }
 
-function stripTags(html: string): string {
-  return decodeEntities(html.replace(/<[^>]*>/g, " "))
-    .replace(/\s+/g, " ")
-    .trim();
+function countWords(text: string): number {
+  let count = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    const isSpace = ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 160;
+    if (!isSpace && !inWord) {
+      count += 1;
+      inWord = true;
+    } else if (isSpace) {
+      inWord = false;
+    }
+  }
+  return count;
 }
 
-function parseAttributes(tagOpen: string): Record<string, string> {
+function normalizeSpace(s: string): string {
+  return decodeEntities(s).replace(/\s+/g, " ").trim();
+}
+
+function parseTagAttributes(html: string, start: number, end: number): Record<string, string> {
   const attrs: Record<string, string> = {};
-  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  // Skip tag name at start
-  const rest = tagOpen.replace(/^<[a-zA-Z0-9:-]+/, "");
-  for (const m of rest.matchAll(attrRe)) {
-    const key = m[1]?.toLowerCase();
-    if (!key) continue;
-    const val = m[2] ?? m[3] ?? m[4] ?? "";
-    attrs[key] = decodeEntities(val);
+  let i = start;
+  while (i < end) {
+    while (i < end && /\s/.test(html[i]!)) i += 1;
+    if (i >= end || html[i] === "/") break;
+
+    const nameStart = i;
+    while (i < end && !/[\s=/>]/.test(html[i]!)) i += 1;
+    const name = html.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      i += 1;
+      continue;
+    }
+
+    while (i < end && /\s/.test(html[i]!)) i += 1;
+    let value = "";
+    if (i < end && html[i] === "=") {
+      i += 1;
+      while (i < end && /\s/.test(html[i]!)) i += 1;
+      if (i < end && (html[i] === '"' || html[i] === "'")) {
+        const quote = html[i]!;
+        i += 1;
+        const valStart = i;
+        while (i < end && html[i] !== quote) i += 1;
+        value = decodeEntities(html.slice(valStart, i));
+        if (i < end && html[i] === quote) i += 1;
+      } else {
+        const valStart = i;
+        while (i < end && !/[\s>]/.test(html[i]!)) i += 1;
+        value = decodeEntities(html.slice(valStart, i));
+      }
+    }
+    attrs[name] = value;
   }
   return attrs;
 }
 
-function extractTagTexts(html: string, tag: string): string[] {
-  const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "gi");
-  const out: string[] = [];
-  for (const m of html.matchAll(re)) {
-    const text = stripTags(m[1] ?? "");
-    if (text) out.push(text);
+/**
+ * Find closing `>` of a tag respecting quoted attributes containing `>`.
+ * Strictly O(tag length), never backtracks.
+ */
+function findTagEnd(html: string, start: number): number {
+  const len = html.length;
+  let quote: string | null = null;
+  for (let i = start; i < len; i += 1) {
+    const ch = html[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
   }
-  return out;
-}
-
-function countWords(text: string): number {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  if (!cleaned) return 0;
-  return cleaned.split(" ").filter(Boolean).length;
+  return -1;
 }
 
 function collectTypes(node: unknown, out: Set<string>): void {
@@ -163,91 +222,18 @@ function analyzeJsonLd(scripts: string[]): JsonLdAnalysis {
   };
 }
 
+/**
+ * Single-pass O(n) linear HTML scanner.
+ * Immune to quadratic ReDoS on unclosed comments/tags, ignores markup inside
+ * <script>/<style>/<noscript>/<svg>, and respects quoted attributes containing `>`.
+ */
 export function analyzeHtml(
   html: string,
   pageUrl: string,
   headers: Record<string, string>
 ): HtmlAnalysis {
-  // Remove HTML comments first so commented-out scripts/tags are ignored
-  const noComments = html.replace(/<!--[\s\S]*?-->/g, "");
-
-  // Extract JSON-LD scripts before stripping <script> blocks
-  const jsonLdScripts: string[] = [];
-  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  for (const m of noComments.matchAll(scriptRe)) {
-    const attrs = parseAttributes(`<script ${m[1] ?? ""}>`);
-    const type = (attrs["type"] ?? "").toLowerCase().split(";")[0]?.trim();
-    if (type === "application/ld+json") {
-      jsonLdScripts.push(m[2] ?? "");
-    }
-  }
-  const jsonLd = analyzeJsonLd(jsonLdScripts);
-
-  const titleMatch = noComments.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch?.[1] ? stripTags(titleMatch[1]) : "";
-
-  const htmlTagMatch = noComments.match(/<html\b[^>]*>/i);
-  const lang = htmlTagMatch ? parseAttributes(htmlTagMatch[0])["lang"]?.trim() || null : null;
-
-  let metaDescription = "";
-  let ogTitle: string | null = null;
-  let ogDescription: string | null = null;
-  const robotsDirectives: string[] = [];
-
-  for (const m of noComments.matchAll(/<meta\b[^>]*>/gi)) {
-    const attrs = parseAttributes(m[0]);
-    const name = (attrs["name"] ?? "").toLowerCase().trim();
-    const property = (attrs["property"] ?? "").toLowerCase().trim();
-    const content = (attrs["content"] ?? "").trim();
-
-    if (name === "description" && content && !metaDescription) metaDescription = content;
-    if (property === "og:title" && content && !ogTitle) ogTitle = content;
-    if (property === "og:description" && content && !ogDescription) ogDescription = content;
-    if (
-      (name === "robots" || name === "googlebot" || name === "gptbot" || name === "claudebot") &&
-      content
-    ) {
-      robotsDirectives.push(content.toLowerCase());
-    }
-  }
-
-  const xRobotsTag = (headers["x-robots-tag"] ?? "").toLowerCase();
-  if (xRobotsTag) robotsDirectives.push(xRobotsTag);
-  const combinedDirectives = robotsDirectives.join(",");
-  const hasNoIndex = /\bnoindex\b/i.test(combinedDirectives);
-  const hasNoAi = /\bnoai\b|\bnoimageai\b/i.test(combinedDirectives);
-
-  let canonical: string | null = null;
-  for (const m of noComments.matchAll(/<link\b[^>]*>/gi)) {
-    const attrs = parseAttributes(m[0]);
-    const rel = (attrs["rel"] ?? "").toLowerCase().split(/\s+/);
-    if (rel.includes("canonical") && attrs["href"]?.trim()) {
-      canonical = attrs["href"].trim();
-      break;
-    }
-  }
-
-  // Isolate <body> if present and strip non-visible blocks
-  const bodyMatch = noComments.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-  const rawBody = bodyMatch?.[1] ?? noComments;
-  const cleanBody = rawBody
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ");
-
-  const h1List = extractTagTexts(cleanBody, "h1");
-  const h1Count = h1List.length;
-  const h1Text = h1List[0] ?? null;
-  const h2Headings = extractTagTexts(cleanBody, "h2").slice(0, 20);
-  const h3Headings = extractTagTexts(cleanBody, "h3").slice(0, 20);
-
-  const questionHeadingCount = [...(h1Text ? [h1Text] : []), ...h2Headings, ...h3Headings].filter(
-    (h) => h.includes("?") || /^(what|how|why|when|where|who|which|can|does|is|are)\b/i.test(h)
-  ).length;
-
-  const listOrRowMatches = cleanBody.match(/<(?:li|tr)\b/gi) ?? [];
-  const hasListsOrTables = listOrRowMatches.length >= 2;
+  const len = html.length;
+  const lowerHtml = html.toLowerCase();
 
   let pageOrigin = "";
   try {
@@ -255,37 +241,252 @@ export function analyzeHtml(
   } catch {
     pageOrigin = "";
   }
-  const seenLinks = new Set<string>();
+
+  let title = "";
+  let metaDescription = "";
+  let lang: string | null = null;
+  let canonical: string | null = null;
+  let ogTitle: string | null = null;
+  let ogDescription: string | null = null;
+  const robotsDirectives: string[] = [];
+  const jsonLdScripts: string[] = [];
+
+  const h1List: string[] = [];
+  const h2Headings: string[] = [];
+  const h3Headings: string[] = [];
   const internalLinks: InternalLink[] = [];
-  for (const m of cleanBody.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
-    const attrs = parseAttributes(`<a ${m[1] ?? ""}>`);
-    const href = attrs["href"]?.trim();
-    if (!href || href.startsWith("#") || href.startsWith("mailto:") || href.startsWith("tel:")) {
+  const seenLinks = new Set<string>();
+  let listOrRowCount = 0;
+  let hasSpaRoot = false;
+  let leadParagraphWords = 0;
+  let visibleWordCount = 0;
+
+  let seenBodyTag = false;
+  let inBody = false;
+  let inHead = false;
+  let inTitle = false;
+  let titleBuf = "";
+
+  let activeHeadingTag: "h1" | "h2" | "h3" | null = null;
+  let headingBuf = "";
+  let inParagraph = false;
+  let paragraphBuf = "";
+  let activeLinkHref: string | null = null;
+  let linkBuf = "";
+
+  let i = 0;
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    const textChunk = lt === -1 ? html.slice(i) : html.slice(i, lt);
+
+    if (textChunk) {
+      if (inTitle) titleBuf += textChunk;
+      if (inBody || !seenBodyTag) {
+        if (activeHeadingTag) headingBuf += textChunk;
+        if (inParagraph) paragraphBuf += textChunk;
+        if (activeLinkHref !== null) linkBuf += textChunk;
+        if (!inHead && !inTitle) {
+          visibleWordCount += countWords(decodeEntities(textChunk));
+        }
+      }
+    }
+
+    if (lt === -1) break;
+
+    // HTML comment <!-- ... -->
+    if (html.startsWith("<!--", lt)) {
+      const closeComment = html.indexOf("-->", lt + 4);
+      if (closeComment === -1) break; // unclosed comment: stop cleanly in O(1)
+      i = closeComment + 3;
       continue;
     }
-    try {
-      const resolved = new URL(href, pageUrl);
-      resolved.hash = "";
-      if (pageOrigin && resolved.origin === pageOrigin && !seenLinks.has(resolved.href)) {
-        seenLinks.add(resolved.href);
-        const text = stripTags(m[2] ?? "").slice(0, 80);
-        internalLinks.push({ url: resolved.href, text: text || resolved.pathname });
-        if (internalLinks.length >= 25) break;
-      }
-    } catch {
-      // ignore invalid href
+
+    // Doctype / processing instruction <! ... > or <? ... >
+    const nextCh = html[lt + 1];
+    if (nextCh === "!" || nextCh === "?") {
+      const gt = html.indexOf(">", lt + 2);
+      if (gt === -1) break;
+      i = gt + 1;
+      continue;
     }
+
+    const gt = findTagEnd(html, lt + 1);
+    if (gt === -1) break; // unclosed tag: stop cleanly in O(1), no quadratic scan
+
+    const isClosing = nextCh === "/";
+    let nameStart = isClosing ? lt + 2 : lt + 1;
+    while (nameStart < gt && /\s/.test(html[nameStart]!)) nameStart += 1;
+    let nameEnd = nameStart;
+    while (nameEnd < gt && !/[\s/>]/.test(html[nameEnd]!)) nameEnd += 1;
+    const tagName = lowerHtml.slice(nameStart, nameEnd);
+
+    if (!tagName) {
+      i = gt + 1;
+      continue;
+    }
+
+    // Raw-text elements: skip directly to matching </tagName> in one O(n) indexOf
+    if (!isClosing && RAW_TEXT_TAGS.has(tagName)) {
+      const attrs = tagName === "script" ? parseTagAttributes(html, nameEnd, gt) : {};
+      const closeTag = `</${tagName}`;
+      let closePos = lowerHtml.indexOf(closeTag, gt + 1);
+      while (closePos !== -1) {
+        const afterName = closePos + closeTag.length;
+        const ch = lowerHtml[afterName];
+        if (ch === ">" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "/") {
+          break;
+        }
+        closePos = lowerHtml.indexOf(closeTag, afterName);
+      }
+
+      if (closePos === -1) {
+        // Unclosed raw-text element: consume remainder safely
+        break;
+      }
+
+      if (tagName === "script") {
+        const scriptType = (attrs["type"] ?? "").toLowerCase().split(";")[0]?.trim();
+        if (scriptType === "application/ld+json") {
+          jsonLdScripts.push(html.slice(gt + 1, closePos));
+        }
+      }
+
+      const closeGt = html.indexOf(">", closePos + closeTag.length);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
+
+    if (!isClosing) {
+      if (tagName === "head") {
+        inHead = true;
+      } else if (tagName === "body") {
+        seenBodyTag = true;
+        inHead = false;
+        inBody = true;
+      } else if (tagName === "html" && lang === null) {
+        const attrs = parseTagAttributes(html, nameEnd, gt);
+        lang = attrs["lang"]?.trim() || null;
+      } else if (tagName === "title" && !title) {
+        inTitle = true;
+        titleBuf = "";
+      } else if (tagName === "meta") {
+        const attrs = parseTagAttributes(html, nameEnd, gt);
+        const name = (attrs["name"] ?? "").toLowerCase().trim();
+        const property = (attrs["property"] ?? "").toLowerCase().trim();
+        const content = (attrs["content"] ?? "").trim();
+
+        if (name === "description" && content && !metaDescription) metaDescription = content;
+        if (property === "og:title" && content && !ogTitle) ogTitle = content;
+        if (property === "og:description" && content && !ogDescription) ogDescription = content;
+        if (ROBOTS_META_NAMES.has(name) && content) {
+          robotsDirectives.push(content.toLowerCase());
+        }
+      } else if (tagName === "link" && canonical === null) {
+        const attrs = parseTagAttributes(html, nameEnd, gt);
+        const relTokens = (attrs["rel"] ?? "").toLowerCase().split(/\s+/);
+        const href = attrs["href"]?.trim();
+        if (
+          relTokens.includes("canonical") &&
+          href &&
+          !/\s/.test(href) &&
+          (href.startsWith("http://") || href.startsWith("https://") || href.startsWith("/"))
+        ) {
+          try {
+            const resolved = new URL(href, pageUrl);
+            if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+              canonical = resolved.href;
+            }
+          } catch {
+            // ignore invalid canonical URL
+          }
+        }
+      } else if (inBody || !seenBodyTag) {
+        if (tagName === "app-root") {
+          hasSpaRoot = true;
+        } else if (tagName === "div" || tagName === "main" || tagName === "section") {
+          const attrs = parseTagAttributes(html, nameEnd, gt);
+          if (attrs["id"] && SPA_ROOT_IDS.has(attrs["id"])) {
+            hasSpaRoot = true;
+          }
+        } else if (tagName === "h1" || tagName === "h2" || tagName === "h3") {
+          activeHeadingTag = tagName;
+          headingBuf = "";
+        } else if (tagName === "p" && leadParagraphWords === 0) {
+          inParagraph = true;
+          paragraphBuf = "";
+        } else if (tagName === "li" || tagName === "tr") {
+          listOrRowCount += 1;
+        } else if (tagName === "a" && internalLinks.length < 25) {
+          const attrs = parseTagAttributes(html, nameEnd, gt);
+          const href = attrs["href"]?.trim();
+          if (href && !href.startsWith("#") && !href.startsWith("mailto:") && !href.startsWith("tel:")) {
+            activeLinkHref = href;
+            linkBuf = "";
+          }
+        }
+      }
+    } else {
+      if (tagName === "head") {
+        inHead = false;
+      } else if (tagName === "body") {
+        inBody = false;
+      } else if (tagName === "title" && inTitle) {
+        inTitle = false;
+        title = normalizeSpace(titleBuf);
+      } else if (tagName === activeHeadingTag) {
+        const text = normalizeSpace(headingBuf);
+        if (text) {
+          if (tagName === "h1") h1List.push(text);
+          else if (tagName === "h2" && h2Headings.length < 20) h2Headings.push(text);
+          else if (tagName === "h3" && h3Headings.length < 20) h3Headings.push(text);
+        }
+        activeHeadingTag = null;
+        headingBuf = "";
+      } else if (tagName === "p" && inParagraph) {
+        const words = countWords(normalizeSpace(paragraphBuf));
+        if (words >= 10 && leadParagraphWords === 0) {
+          leadParagraphWords = words;
+        }
+        inParagraph = false;
+        paragraphBuf = "";
+      } else if (tagName === "a" && activeLinkHref !== null) {
+        try {
+          const resolved = new URL(activeLinkHref, pageUrl);
+          resolved.hash = "";
+          if (
+            (resolved.protocol === "http:" || resolved.protocol === "https:") &&
+            pageOrigin &&
+            resolved.origin === pageOrigin &&
+            !seenLinks.has(resolved.href)
+          ) {
+            seenLinks.add(resolved.href);
+            const text = normalizeSpace(linkBuf).slice(0, 80);
+            internalLinks.push({ url: resolved.href, text: text || resolved.pathname });
+          }
+        } catch {
+          // ignore invalid href
+        }
+        activeLinkHref = null;
+        linkBuf = "";
+      }
+    }
+
+    i = gt + 1;
   }
 
-  const visibleWordCount = countWords(stripTags(cleanBody));
+  const xRobotsTag = (headers["x-robots-tag"] ?? "").toLowerCase();
+  if (xRobotsTag) robotsDirectives.push(xRobotsTag);
+  const combinedDirectives = robotsDirectives.join(",");
+  const hasNoIndex = /\b(?:noindex|none)\b/i.test(combinedDirectives);
+  const hasNoAi = /\bnoai\b|\bnoimageai\b/i.test(combinedDirectives);
 
-  const paragraphs = extractTagTexts(cleanBody, "p")
-    .map((t) => countWords(t))
-    .filter((w) => w >= 10);
-  const leadParagraphWords = paragraphs[0] ?? 0;
+  const jsonLd = analyzeJsonLd(jsonLdScripts);
+  const h1Count = h1List.length;
+  const h1Text = h1List[0] ?? null;
 
-  const hasSpaRoot = /\bid\s*=\s*["'](?:root|app|__next|__nuxt)["']|<app-root\b/i.test(rawBody);
-  const isEmptySpaShell = hasSpaRoot && visibleWordCount < 50;
+  const questionHeadingCount = [...(h1Text ? [h1Text] : []), ...h2Headings, ...h3Headings].filter(
+    (h) => h.includes("?") || /^(what|how|why|when|where|who|which|can|does|is|are)\b/i.test(h)
+  ).length;
 
   return {
     title,
@@ -297,13 +498,13 @@ export function analyzeHtml(
     hasNoIndex,
     hasNoAi,
     visibleWordCount,
-    isEmptySpaShell,
+    isEmptySpaShell: hasSpaRoot && visibleWordCount < 50,
     h1Count,
     h1Text,
     h2Headings,
     h3Headings,
     leadParagraphWords,
-    hasListsOrTables,
+    hasListsOrTables: listOrRowCount >= 2,
     questionHeadingCount,
     internalLinks,
     jsonLd,

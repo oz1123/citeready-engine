@@ -10,6 +10,8 @@ interface AgentGroup {
   rules: Rule[];
 }
 
+const MAX_RULE_LENGTH = 2048;
+
 function parseRobotsGroups(raw: string): { groups: AgentGroup[]; sitemaps: string[] } {
   const groups: AgentGroup[] = [];
   const sitemaps: string[] = [];
@@ -45,9 +47,8 @@ function parseRobotsGroups(raw: string): { groups: AgentGroup[]; sitemaps: strin
 
     if ((field === "allow" || field === "disallow") && current) {
       seenRuleInCurrent = true;
-      // Empty Disallow means allow all — skip empty rule
       if (field === "disallow" && value === "") continue;
-      if (value) {
+      if (value && value.length <= MAX_RULE_LENGTH) {
         current.rules.push({ type: field, path: value });
       }
     }
@@ -56,22 +57,94 @@ function parseRobotsGroups(raw: string): { groups: AgentGroup[]; sitemaps: strin
   return { groups, sitemaps: [...new Set(sitemaps)] };
 }
 
+/**
+ * Linear/non-backtracking wildcard matcher supporting RFC 9309 `*` and trailing `$`.
+ * Immune to ReDoS regardless of adversarial robots.txt patterns.
+ */
 function matchPattern(rulePath: string, targetPath: string): number {
   const anchoredEnd = rulePath.endsWith("$");
-  const cleanPattern = anchoredEnd ? rulePath.slice(0, -1) : rulePath;
-  const escaped = cleanPattern
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  const regex = new RegExp(`^${escaped}${anchoredEnd ? "$" : ""}`);
-  if (!regex.test(targetPath)) return -1;
+  const pattern = anchoredEnd ? rulePath.slice(0, -1) : rulePath;
+  const pLen = pattern.length;
+  const tLen = targetPath.length;
+
+  let pIdx = 0;
+  let tIdx = 0;
+  let starPIdx = -1;
+  let starTIdx = 0;
+
+  while (pIdx < pLen && tIdx < tLen) {
+    const ch = pattern[pIdx]!;
+    if (ch === "*") {
+      // Collapse consecutive wildcards
+      while (pIdx < pLen && pattern[pIdx] === "*") pIdx += 1;
+      starPIdx = pIdx;
+      starTIdx = tIdx;
+      if (pIdx === pLen) return rulePath.length;
+    } else if (ch === targetPath[tIdx]) {
+      pIdx += 1;
+      tIdx += 1;
+    } else if (starPIdx !== -1) {
+      starTIdx += 1;
+      tIdx = starTIdx;
+      pIdx = starPIdx;
+    } else {
+      return -1;
+    }
+  }
+
+  // Consume any trailing '*' in pattern
+  while (pIdx < pLen && pattern[pIdx] === "*") pIdx += 1;
+
+  if (pIdx < pLen) return -1;
+  if (anchoredEnd && tIdx !== tLen) {
+    // Backtrack star to match up to end of targetPath if possible
+    if (starPIdx === -1) return -1;
+    // Re-check suffix match from end when anchored with `$`
+    const suffix = pattern.slice(starPIdx);
+    if (!suffix.includes("*")) {
+      return targetPath.endsWith(suffix) && tLen - suffix.length >= starTIdx ? rulePath.length : -1;
+    }
+    // General anchored match via O(pLen * tLen) rolling DP (strictly bounded)
+    return dpAnchoredMatch(pattern, targetPath) ? rulePath.length : -1;
+  }
+
   return rulePath.length;
+}
+
+function dpAnchoredMatch(pattern: string, target: string): boolean {
+  const m = pattern.length;
+  const n = target.length;
+  // Cap DP work strictly to avoid memory blowup on extreme URLs
+  if (m * n > 2_000_000) return false;
+  let prev = new Uint8Array(n + 1);
+  let curr = new Uint8Array(n + 1);
+  prev[0] = 1;
+  for (let i = 1; i <= m; i += 1) {
+    curr.fill(0);
+    const p = pattern[i - 1]!;
+    if (p === "*") {
+      let seen = 0;
+      for (let j = 0; j <= n; j += 1) {
+        if (prev[j]) seen = 1;
+        curr[j] = seen;
+      }
+    } else {
+      for (let j = 1; j <= n; j += 1) {
+        if (prev[j - 1] && p === target[j - 1]) {
+          curr[j] = 1;
+        }
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n] === 1;
 }
 
 function evaluateBot(groups: AgentGroup[], botName: string, targetPath: string): BotAccessStatus {
   const botLower = botName.toLowerCase();
 
-  // Specific user-agent groups override wildcard (*) groups per RFC 9309
   const specificGroups = groups.filter((g) => g.agents.some((a) => a === botLower));
   const applicableGroups =
     specificGroups.length > 0 ? specificGroups : groups.filter((g) => g.agents.includes("*"));

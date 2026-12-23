@@ -4,7 +4,7 @@ export interface JsonRpcRequest {
   jsonrpc: "2.0";
   id?: string | number | null;
   method: string;
-  params?: Record<string, unknown>;
+  params?: unknown;
 }
 
 export const MCP_TOOLS = [
@@ -45,13 +45,38 @@ export const MCP_TOOLS = [
   },
 ];
 
-export async function handleMcpJsonRpc(
-  payload: JsonRpcRequest,
-  auditOptions: AuditOptions = {}
-): Promise<Record<string, unknown>> {
-  const id = payload.id ?? null;
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
 
-  if (payload.method === "initialize") {
+/**
+ * Handles a single JSON-RPC 2.0 MCP message.
+ * Returns `null` for notifications (no `id` field) per JSON-RPC 2.0 §4.1 & MCP 2025-03-26.
+ */
+export async function handleMcpJsonRpc(
+  rawPayload: unknown,
+  auditOptions: AuditOptions = {}
+): Promise<Record<string, unknown> | null> {
+  if (!isPlainObject(rawPayload) || rawPayload["jsonrpc"] !== "2.0" || typeof rawPayload["method"] !== "string") {
+    return {
+      jsonrpc: "2.0",
+      id: isPlainObject(rawPayload) && (typeof rawPayload["id"] === "string" || typeof rawPayload["id"] === "number")
+        ? rawPayload["id"]
+        : null,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
+    };
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(rawPayload, "id") && rawPayload["id"] !== undefined;
+  const id = hasId ? (rawPayload["id"] as string | number | null) : null;
+  const method = rawPayload["method"];
+
+  // Notifications have no `id` and must NOT produce a response payload
+  if (!hasId || method.startsWith("notifications/")) {
+    return null;
+  }
+
+  if (method === "initialize") {
     return {
       jsonrpc: "2.0",
       id,
@@ -68,11 +93,11 @@ export async function handleMcpJsonRpc(
     };
   }
 
-  if (payload.method === "notifications/initialized" || payload.method === "ping") {
+  if (method === "ping") {
     return { jsonrpc: "2.0", id, result: {} };
   }
 
-  if (payload.method === "tools/list") {
+  if (method === "tools/list") {
     return {
       jsonrpc: "2.0",
       id,
@@ -80,20 +105,34 @@ export async function handleMcpJsonRpc(
     };
   }
 
-  if (payload.method === "tools/call") {
-    const params = payload.params ?? {};
-    const toolName = typeof params["name"] === "string" ? params["name"] : "";
-    const args = (params["arguments"] as Record<string, unknown> | undefined) ?? {};
-    const url = typeof args["url"] === "string" ? args["url"].trim() : "";
+  if (method === "tools/call") {
+    const rawParams = rawPayload["params"];
+    if (!isPlainObject(rawParams)) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: expected object" },
+      };
+    }
 
+    const toolName = typeof rawParams["name"] === "string" ? rawParams["name"] : "";
+    const rawArgs = rawParams["arguments"];
+    const args = isPlainObject(rawArgs) ? rawArgs : {};
+
+    if (toolName !== "audit_ai_visibility" && toolName !== "generate_geo_fix_kit") {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: `Unknown tool: ${toolName}` },
+      };
+    }
+
+    const url = typeof args["url"] === "string" ? args["url"].trim() : "";
     if (!url) {
       return {
         jsonrpc: "2.0",
         id,
-        result: {
-          isError: true,
-          content: [{ type: "text", text: JSON.stringify({ error: "Missing required argument: url" }) }],
-        },
+        error: { code: -32602, message: "Invalid params: missing required string argument 'url'" },
       };
     }
 
@@ -110,52 +149,74 @@ export async function handleMcpJsonRpc(
       };
     }
 
-    if (toolName === "generate_geo_fix_kit") {
-      const result = await auditUrl(url, { ...auditOptions, includeFixes: true });
-      if (result.status === "error") {
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            isError: true,
-            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          },
-        };
-      }
+    const result = await auditUrl(url, { ...auditOptions, includeFixes: true });
+    if (result.status === "error") {
       return {
         jsonrpc: "2.0",
         id,
         result: {
-          isError: false,
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  url: result.finalUrl,
-                  score: result.score,
-                  grade: result.grade,
-                  fixKit: result.fixKit,
-                },
-                null,
-                2
-              ),
-            },
-          ],
+          isError: true,
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         },
       };
     }
-
     return {
       jsonrpc: "2.0",
       id,
-      error: { code: -32601, message: `Unknown tool: ${toolName}` },
+      result: {
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                url: result.finalUrl,
+                score: result.score,
+                grade: result.grade,
+                fixKit: result.fixKit,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      },
     };
   }
 
   return {
     jsonrpc: "2.0",
     id,
-    error: { code: -32601, message: `Method not found: ${payload.method}` },
+    error: { code: -32601, message: `Method not found: ${method}` },
   };
+}
+
+/**
+ * Handles both single JSON-RPC 2.0 requests and JSON-RPC 2.0 batch arrays.
+ * Returns `null` when all items were notifications (caller responds HTTP 202 empty body).
+ */
+export async function handleMcpPayload(
+  parsed: unknown,
+  auditOptions: AuditOptions = {}
+): Promise<{ status: 200 | 202 | 400; body: unknown }> {
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      return {
+        status: 400,
+        body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Empty JSON-RPC batch" } },
+      };
+    }
+    const capped = parsed.slice(0, 10);
+    const responses: Record<string, unknown>[] = [];
+    for (const item of capped) {
+      const res = await handleMcpJsonRpc(item, auditOptions);
+      if (res !== null) responses.push(res);
+    }
+    if (responses.length === 0) return { status: 202, body: null };
+    return { status: 200, body: responses };
+  }
+
+  const single = await handleMcpJsonRpc(parsed, auditOptions);
+  if (single === null) return { status: 202, body: null };
+  return { status: 200, body: single };
 }

@@ -22,7 +22,8 @@
     "apps/*/src/**/*.ts",
     "apps/*/test/**/*.ts",
     "adapters/*/src/**/*.ts",
-    "adapters/*/test/**/*.ts"
+    "adapters/*/test/**/*.ts",
+    "adapters/shared/**/*.ts"
   ],
   "exclude": ["node_modules", "**/dist"]
 }

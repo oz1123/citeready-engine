@@ -158,10 +158,18 @@ export type FetchErrorCode =
   | "TIMEOUT"
   | "NETWORK_ERROR";
 
+export interface SubrequestBudget {
+  used: number;
+  limit: number;
+}
+
 export interface AuditOptions {
   includeFixes?: boolean;
   timeoutMs?: number;
   maxHtmlBytes?: number;
+  sitemapLimit?: number;
+  maxSubrequests?: number;
+  subrequestBudget?: SubrequestBudget;
   fetchImpl?: typeof fetch;
 }
 

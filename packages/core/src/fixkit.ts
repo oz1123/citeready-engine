@@ -1,37 +1,47 @@
 import type { AuditSignals, FixKit, RedactedFixKit, ScoreResult } from "./types.js";
 
+function sanitizeSingleLine(input: string): string {
+  return input.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function escapeMarkdownUrl(url: string): string {
+  return url.replace(/\(/g, "%28").replace(/\)/g, "%29").replace(/\s+/g, "%20");
+}
+
 function cleanBrandName(signals: AuditSignals): string {
   const raw = signals.html.ogTitle || signals.html.title || signals.html.h1Text;
   if (raw) {
-    const firstSegment = raw.split(/\s+[|\-–—:]\s+/)[0]?.trim();
+    const single = sanitizeSingleLine(raw);
+    const firstSegment = single.split(/\s+[|\-–—:]\s+/)[0]?.trim();
     if (firstSegment && firstSegment.length >= 2) return firstSegment;
-    return raw.trim();
+    return single;
   }
   return new URL(signals.origin).hostname.replace(/^www\./, "");
 }
 
 function buildLlmsTxt(signals: AuditSignals): string {
   const brand = cleanBrandName(signals);
-  const summary =
+  const summary = sanitizeSingleLine(
     signals.html.metaDescription ||
-    signals.html.ogDescription ||
-    `${brand} official website and documentation (${signals.origin}).`;
+      signals.html.ogDescription ||
+      `${brand} official website and documentation (${signals.origin}).`
+  );
 
   const linkMap = new Map<string, string>();
-  linkMap.set(signals.finalUrl, signals.html.title || "Home");
+  linkMap.set(signals.finalUrl, sanitizeSingleLine(signals.html.title || "Home"));
 
   for (const link of signals.html.internalLinks) {
     if (!linkMap.has(link.url) && linkMap.size < 12) {
-      linkMap.set(link.url, link.text || link.url);
+      linkMap.set(link.url, sanitizeSingleLine(link.text || link.url));
     }
   }
   for (const smUrl of signals.sitemapUrls) {
     if (!linkMap.has(smUrl) && linkMap.size < 15) {
       try {
         const p = new URL(smUrl).pathname.replace(/^\/|\/$/g, "") || "Home";
-        linkMap.set(smUrl, p.replace(/[-_/]+/g, " "));
+        linkMap.set(smUrl, sanitizeSingleLine(p.replace(/[-_/]+/g, " ")));
       } catch {
-        linkMap.set(smUrl, smUrl);
+        linkMap.set(smUrl, sanitizeSingleLine(smUrl));
       }
     }
   }
@@ -45,14 +55,15 @@ function buildLlmsTxt(signals: AuditSignals): string {
   ];
 
   for (const [url, label] of linkMap.entries()) {
-    const safeLabel = label.replace(/[\[\]\r\n]/g, " ").trim() || url;
-    lines.push(`- [${safeLabel}](${url})`);
+    const safeLabel = sanitizeSingleLine(label.replace(/[\[\]]/g, " ")) || url;
+    lines.push(`- [${safeLabel}](${escapeMarkdownUrl(url)})`);
   }
 
   if (signals.html.h2Headings.length > 0) {
     lines.push("", "## Core Topics");
     for (const h2 of signals.html.h2Headings.slice(0, 8)) {
-      lines.push(`- ${h2.replace(/[\r\n]+/g, " ").trim()}`);
+      const cleanH2 = sanitizeSingleLine(h2);
+      if (cleanH2) lines.push(`- ${cleanH2}`);
     }
   }
 
@@ -82,10 +93,11 @@ function buildRobotsTxtPatch(signals: AuditSignals): string {
 
 function buildJsonLdSnippet(signals: AuditSignals): string {
   const brand = cleanBrandName(signals);
-  const description =
+  const description = sanitizeSingleLine(
     signals.html.metaDescription ||
-    signals.html.ogDescription ||
-    `${brand} official site.`;
+      signals.html.ogDescription ||
+      `${brand} official site.`
+  );
 
   const graph: Record<string, unknown>[] = [
     {
@@ -112,14 +124,17 @@ function buildJsonLdSnippet(signals: AuditSignals): string {
     graph.push({
       "@type": "FAQPage",
       "@id": `${signals.finalUrl}#faq`,
-      mainEntity: questionHeadings.slice(0, 5).map((q) => ({
-        "@type": "Question",
-        name: q.endsWith("?") ? q : `${q}?`,
-        acceptedAnswer: {
-          "@type": "Answer",
-          text: `Replace with a concise 2-3 sentence factual answer from ${signals.finalUrl}.`,
-        },
-      })),
+      mainEntity: questionHeadings.slice(0, 5).map((q) => {
+        const cleanQ = sanitizeSingleLine(q);
+        return {
+          "@type": "Question",
+          name: cleanQ.endsWith("?") ? cleanQ : `${cleanQ}?`,
+          acceptedAnswer: {
+            "@type": "Answer",
+            text: `Replace with a concise 2-3 sentence factual answer from ${signals.finalUrl}.`,
+          },
+        };
+      }),
     });
   }
 
@@ -128,7 +143,6 @@ function buildJsonLdSnippet(signals: AuditSignals): string {
     "@graph": graph,
   };
 
-  // Escape closing script sequence safely inside JSON string output
   const safeJson = JSON.stringify(payload, null, 2).replace(/<\/script/gi, "<\\/script");
   return `<script type="application/ld+json">\n${safeJson}\n</script>`;
 }

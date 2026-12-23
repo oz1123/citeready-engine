@@ -12,7 +12,7 @@
 2. לחץ **Actors → Create new → Link GitHub repository**:
    - Repository: `https://github.com/oz1123/citeready-engine`
    - Branch: `main`
-   - Folder / Actor directory: `adapters/apify`
+   - Folder (Build Context): השאר ריק (שורש הריפו) והגדר **Actor JSON path** ל־`adapters/apify/.actor/actor.json` (שמצביע על `adapters/apify/Dockerfile` מתוך שורש המונוריפו).
 3. לחץ **Build** (Dockerfile בונה Node 22 קל בלי Chromium).
 4. בלשונית **Publication → Monetization**:
    - בחר **Pay per event (PPE)** (האירועים כבר מוגדרים ב־`adapters/apify/.actor/pay_per_event.json`: `url-audited` ב־`$0.01`, `fix-kit-generated` ב־`$0.02`).

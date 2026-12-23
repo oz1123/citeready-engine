@@ -226,5 +226,61 @@ describe("CiteReady Cloudflare Worker", () => {
     const parsedToolResult = JSON.parse(callJson.result.content[0]!.text) as { status: string; score: number };
     expect(parsedToolResult.status).toBe("ok");
     expect(parsedToolResult.score).toBeGreaterThan(0);
+
+    // Notification (no id) -> 202 empty body (Finding #9)
+    const notifRes = await handler.fetch(
+      new Request("https://citeready.oz1123.workers.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${TEST_ENV.INTERNAL_API_KEY}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      }),
+      TEST_ENV
+    );
+    expect(notifRes.status).toBe(202);
+    expect(await notifRes.text()).toBe("");
+
+    // GET /mcp -> 405 Method Not Allowed (Finding #9)
+    const getMcp = await handler.fetch(
+      new Request("https://citeready.oz1123.workers.dev/mcp", {
+        method: "GET",
+        headers: { authorization: `Bearer ${TEST_ENV.INTERNAL_API_KEY}` },
+      }),
+      TEST_ENV
+    );
+    expect(getMcp.status).toBe(405);
+
+    // Null params -> -32602 without crashing (Finding #9)
+    const nullParams = await handler.fetch(
+      new Request("https://citeready.oz1123.workers.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${TEST_ENV.INTERNAL_API_KEY}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: null }),
+      }),
+      TEST_ENV
+    );
+    expect(nullParams.status).toBe(200);
+    const nullParamsJson = (await nullParams.json()) as { error: { code: number } };
+    expect(nullParamsJson.error.code).toBe(-32602);
+
+    // Oversized JSON body -> 413 (Finding #13)
+    const hugeBody = JSON.stringify({ url: "https://example.com/" + "a".repeat(70_000) });
+    const tooLarge = await handler.fetch(
+      new Request("https://citeready.oz1123.workers.dev/api/demo/audit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.99",
+        },
+        body: hugeBody,
+      }),
+      TEST_ENV
+    );
+    expect(tooLarge.status).toBe(413);
   });
 });

@@ -1,5 +1,5 @@
 import { InvalidUrlError, SsrfError, validatePublicUrl } from "./ssrf.js";
-import type { FetchErrorCode } from "./types.js";
+import type { FetchErrorCode, SubrequestBudget } from "./types.js";
 
 export interface SafeFetchOptions {
   timeoutMs?: number;
@@ -8,6 +8,7 @@ export interface SafeFetchOptions {
   requireHtml?: boolean;
   method?: "GET" | "HEAD";
   fetchImpl?: typeof fetch;
+  subrequestBudget?: SubrequestBudget;
 }
 
 export interface SafeFetchSuccess {
@@ -99,6 +100,7 @@ export async function safeFetchText(
   const maxRedirects = options.maxRedirects ?? 2;
   const method = options.method ?? "GET";
   const fetchFn = options.fetchImpl ?? fetch;
+  const budget = options.subrequestBudget;
 
   let currentUrl: URL;
   try {
@@ -114,6 +116,17 @@ export async function safeFetchText(
   }
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (budget) {
+      if (budget.used >= budget.limit) {
+        return {
+          ok: false,
+          errorCode: "NETWORK_ERROR",
+          errorMessage: `Subrequest budget exhausted (${budget.limit})`,
+        };
+      }
+      budget.used += 1;
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -132,6 +145,13 @@ export async function safeFetchText(
       });
     } catch (err) {
       clearTimeout(timer);
+      if (err instanceof SsrfError || (err instanceof Error && err.name === "SsrfError")) {
+        return {
+          ok: false,
+          errorCode: "SSRF_BLOCKED",
+          errorMessage: err.message,
+        };
+      }
       const isAbort =
         (err instanceof Error && err.name === "AbortError") ||
         String(err).toLowerCase().includes("abort");
@@ -146,7 +166,6 @@ export async function safeFetchText(
       };
     }
 
-    // Handle 3xx redirects manually so every redirect target passes SSRF validation
     if (response.status >= 300 && response.status < 400) {
       clearTimeout(timer);
       try {
