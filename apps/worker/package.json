@@ -1,0 +1,9 @@
+{
+  "name": "@citeready/worker",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@citeready/core": "*"
+  }
+}

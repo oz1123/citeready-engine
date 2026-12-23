@@ -1,0 +1,26 @@
+{
+  "name": "citeready-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "adapters/*"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.base.json",
+    "build:worker": "esbuild apps/worker/src/index.ts --bundle --format=esm --platform=neutral --conditions=worker,browser,module --target=es2022 --outfile=apps/worker/dist/worker.js",
+    "build:apify": "esbuild adapters/apify/src/main.ts --bundle --format=esm --platform=node --target=node22 --packages=external --outfile=adapters/apify/dist/main.js",
+    "build:mcpize": "esbuild adapters/mcpize/src/server.ts --bundle --format=esm --platform=node --target=node22 --outfile=adapters/mcpize/dist/server.js"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

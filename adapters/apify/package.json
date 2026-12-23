@@ -1,0 +1,13 @@
+{
+  "name": "@citeready/apify-actor",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@citeready/core": "*",
+    "apify": "^3.2.6"
+  }
+}
