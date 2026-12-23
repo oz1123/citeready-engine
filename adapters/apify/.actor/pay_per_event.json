@@ -1,0 +1,14 @@
+{
+  "events": {
+    "url-audited": {
+      "eventTitle": "URL Audited (0-100 GEO/AEO Score)",
+      "eventDescription": "One public URL successfully audited across all 6 AI visibility pillars. Failed or non-HTML URLs are never charged.",
+      "eventPriceUsd": 0.01
+    },
+    "fix-kit-generated": {
+      "eventTitle": "Domain Auto-Fix Kit Generated",
+      "eventDescription": "Ready-to-deploy /llms.txt, /robots.txt AI patch, and valid Schema.org JSON-LD snippet. Charged once per unique domain.",
+      "eventPriceUsd": 0.02
+    }
+  }
+}

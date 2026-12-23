@@ -1,0 +1,13 @@
+{
+  "actorSpecification": 1,
+  "name": "citeready-geo-auditor",
+  "title": "CiteReady: AI Search (GEO/AEO) Audit & Auto-Fix Kit",
+  "description": "Audit any website's AI search visibility (GPTBot, ClaudeBot, PerplexityBot, /llms.txt, Schema.org JSON-LD, SSR) with a deterministic 0-100 score and generate a ready-to-deploy Auto-Fix Kit.",
+  "version": "1.0",
+  "meta": {
+    "templateId": "ts-start"
+  },
+  "input": "./input_schema.json",
+  "output": "./output_schema.json",
+  "dockerfile": "../Dockerfile"
+}

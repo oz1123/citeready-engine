@@ -1,0 +1,48 @@
+name: Weekly Smoke Test & Unit Verification
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:worker
+      - run: npm run build:apify
+      - run: npm run build:mcpize
+      - name: Live Benchmark Smoke Test (Worker bundle)
+        run: |
+          node --input-type=module -e '
+            const mod = await import("./apps/worker/dist/worker.js");
+            const worker = mod.default;
+            const env = { INTERNAL_API_KEY: "ci-smoke-test-token" };
+            const res = await worker.fetch(
+              new Request("https://ci.local/api/v1/batch", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  authorization: "Bearer ci-smoke-test-token",
+                },
+                body: JSON.stringify({ urls: ["https://cloudflare.com", "https://example.com"] }),
+              }),
+              env
+            );
+            const data = await res.json();
+            if (res.status !== 200 || data.succeededCount < 2) {
+              console.error("Smoke test FAILED:", JSON.stringify(data));
+              process.exit(1);
+            }
+            console.log("Smoke test PASS:", data.results.map(r => `${r.url} -> ${r.score}/100 (${r.grade})`));
+          '

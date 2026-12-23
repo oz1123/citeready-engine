@@ -1,0 +1,35 @@
+{
+  "title": "CiteReady GEO/AEO Auditor & Auto-Fix Kit Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "urls": {
+      "title": "URLs to Audit",
+      "type": "array",
+      "description": "List of public http/https URLs to audit for AI Search Visibility (ChatGPT, Claude, Perplexity, Google AI). Duplicates and #fragment variants are automatically removed.",
+      "editor": "stringList",
+      "prefill": ["https://example.com"]
+    },
+    "generateFixes": {
+      "title": "Generate Copy-Paste Auto-Fix Kit",
+      "type": "boolean",
+      "description": "Generate ready-to-deploy /llms.txt, /robots.txt AI bot patch, and validated Schema.org JSON-LD. Charged once per unique domain ($0.02/domain), never per page.",
+      "default": true
+    },
+    "discoverFromSitemap": {
+      "title": "Discover Additional Pages from sitemap.xml",
+      "type": "boolean",
+      "description": "When enabled, automatically discovers same-origin URLs from sitemap.xml up to maxUrls.",
+      "default": false
+    },
+    "maxUrls": {
+      "title": "Maximum URLs per Run",
+      "type": "integer",
+      "description": "Hard cap on total URLs audited in this run (1-500). Failed URLs are never billed.",
+      "default": 50,
+      "minimum": 1,
+      "maximum": 500
+    }
+  },
+  "required": ["urls"]
+}

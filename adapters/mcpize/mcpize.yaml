@@ -1,0 +1,17 @@
+name: citeready-geo-auditor
+version: 1.0.0
+description: Deterministic AI Search Visibility (GEO/AEO) Auditor & Copy-Paste Auto-Fix Kit (llms.txt, robots.txt AI patch, Schema.org JSON-LD)
+runtime: node22
+transport: streamable-http
+entrypoint: dist/server.js
+endpoint: /mcp
+healthCheck: /health
+pricing:
+  model: per-call-or-subscription
+  recommendedPerCallUsd: 0.015
+  recommendedProMonthlyUsd: 9
+tools:
+  - name: audit_ai_visibility
+    description: Audit any public URL for AI Search Visibility (0-100 score, 8 AI bots, llms.txt, JSON-LD, SSR, citability, and optional Auto-Fix Kit).
+  - name: generate_geo_fix_kit
+    description: Generate ready-to-deploy /llms.txt, /robots.txt AI crawler patch, and valid Schema.org JSON-LD for any public URL.
